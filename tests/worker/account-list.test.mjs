@@ -105,6 +105,7 @@ test('the export is the data object\'s stored text sent as is: its ETag is the o
  assert.equal(etag,`"${sha256(text).slice(0,32)}"`,'the tag the Worker used to compute from the serialised list');
  assert.equal(text,core.store.db.prepare('SELECT result_json FROM cache WHERE key=?').get(LIST_CACHE_KEY).result_json,'the body is the cache row, byte for byte');
  assert.deepEqual(calls,['listExport'],'the Worker never receives the list as an object');
+ const stored=await core.listExport();assert.ok(stored instanceof Response,'handed over as a Response: the body crosses to the Worker as a stream');assert.equal(stored.headers.get('etag'),etag);assert.equal(await stored.text(),text);calls.length=0;
  const v3=await get(app,EXPORT_V3),v3Text=await v3.text();assert.equal(v3.headers.get('ETag'),`"${sha256(v3Text).slice(0,32)}"`);assert.notEqual(v3.headers.get('ETag'),etag);
  t+=300000+1;const kept=await get(app,EXPORT);
  assert.equal(kept.headers.get('ETag'),etag,'nothing changed: the kept list keeps its tag');assert.equal(await kept.text(),text);

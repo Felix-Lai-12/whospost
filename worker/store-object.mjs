@@ -71,8 +71,10 @@ export class StoreObjectCore{
  }
  /** The public hashed account list for the extension (worker/account-list.mjs), signals-v2 unless `version` says v3. */
  listEntries(version){return accountList(this,version);}
- /** The export as stored text and ETag, and the v2 entries under the given hash prefixes (the two public list routes). */
- listExport(version){return accountListText(this,version);}
+ /** The export as a Response over the stored text, its ETag in the header: RPC hands the Worker the body as a stream, so
+  *  the megabyte of text is never a string in the Worker (as a string it still cost about 12 ms of CPU per edge miss).
+  *  listBuckets: the v2 entries under the given hash prefixes. */
+ async listExport(version){const {text,etag}=await accountListText(this,version);return new Response(text,{headers:{ETag:`"${etag}"`}});}
  listBuckets(prefixes){return accountListBuckets(this,prefixes);}
  appeal(body){return saveAppeal(this,body);}
  profileReport(body,reporter){return saveProfileReport(this,body,reporter);}
