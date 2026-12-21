@@ -48,6 +48,8 @@ export class WhospostStore extends DurableObject{
  adminScans(){return this.core.adminScans();}
  requestLog(){return this.core.requestLog();}
  listEntries(version){return this.core.listEntries(version);}
+ listExport(version){return this.core.listExport(version);}
+ listBuckets(prefixes){return this.core.listBuckets(prefixes);}
  appeal(body){return this.core.appeal(body);}
  profileReport(body,reporter){return this.core.profileReport(body,reporter);}
  profileStats(){return this.core.profileStats();}

@@ -46,18 +46,24 @@ export function listStamp(db){
  const one=sql=>{try{return Object.values(db.prepare(sql).get()??{}).join(',');}catch{return '';}};
  return [one("SELECT COUNT(*),MAX(updated_at) FROM scans WHERE status='completed'"),one('SELECT COUNT(*) FROM appeals'),one('SELECT COUNT(*),MAX(updated) FROM ai_jobs'),one('SELECT COUNT(*),MAX(at) FROM profile_reports')].join('|');
 }
-/** The whole list for `version` (signals-v2 by default): the newest completed scan per account, from the cache row when
- *  it is fresh. When the row expires and nothing changed (same listStamp), the old list is kept for another LIST_TTL,
- *  same `generated` and ETag; otherwise a rebuild reads the scans table once, then one view and one AI job per account,
- *  and stores every version from that one pass. */
-export async function accountList(core,version=LIST_VERSION){
- if(!LIST_VERSIONS.includes(version))throw new Error(`unknown list version ${version}`);
- const cached=core.store.cacheGet(cacheKey(version));if(cached)return cached;
- const db=core.store.db,stamp=listStamp(db);
+// The stamp and the ETags outlive the five-minute rows by a week: an unchanged list is kept that long before a rebuild.
+const ETAG_TTL=7*86400000;
+const etagKey=version=>`list:${version}:etag`,nowIso=core=>new Date(core.store.now()).toISOString();
+const freshText=(core,version)=>core.store.db.prepare('SELECT result_json FROM cache WHERE key=? AND expires_at>?').get(cacheKey(version),nowIso(core))?.result_json;
+/** The ETag of a list text: the first 32 hex digits of its SHA-256, as the Worker used to compute per edge miss. */
+const listEtag=async text=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(text)))].map(b=>b.toString(16).padStart(2,'0')).join('').slice(0,32);
+/** Makes the cache row of every list version fresh. When the rows expired and nothing changed (same listStamp), the old
+ *  rows are kept for another LIST_TTL, same `generated` and ETag, by moving their expiry (the 1 MB text is not rewritten);
+ *  otherwise a rebuild reads the scans table once, then one view and one AI job per account, and stores every version
+ *  and its ETag from that one pass. */
+async function refreshLists(core){
+ const db=core.store.db;
+ if(LIST_VERSIONS.every(v=>freshText(core,v)!==undefined))return;
+ const stamp=listStamp(db),expires=new Date(core.store.now()+LIST_TTL).toISOString();
  if(core.store.cacheGet(LIST_STAMP_KEY)?.stamp===stamp){
-  // The expired row itself is the old list (cacheGet skips expired rows, so it is read directly).
-  const row=db.prepare('SELECT result_json FROM cache WHERE key=?').get(cacheKey(version));
-  if(row){const value=JSON.parse(row.result_json);core.store.cacheSet(cacheKey(version),value,LIST_TTL);return value;}
+  // cacheGet skips expired rows, so the expired rows (the old lists) are counted and extended directly.
+  const kept=LIST_VERSIONS.filter(v=>db.prepare('SELECT 1 AS x FROM cache WHERE key=?').get(cacheKey(v)));
+  if(kept.length===LIST_VERSIONS.length){for(const v of kept)db.prepare('UPDATE cache SET expires_at=? WHERE key=?').run(expires,cacheKey(v));return;}
  }
  const shared=sharedProfiles(db),appealCounts=new Map(db.prepare('SELECT h,COUNT(*) AS n FROM appeals GROUP BY h').all().map(r=>[r.h,r.n]));
  const seen=new Set(),accounts=Object.fromEntries(LIST_VERSIONS.map(v=>[v,[]]));
@@ -68,9 +74,30 @@ export async function accountList(core,version=LIST_VERSION){
   const options={appeals:appealCounts.get(await hashUsername(key))??0,ai:judged?.result??null,content:judged?.content??null,updated:updated_at,profile:shared.get(key)??null};
   for(const v of LIST_VERSIONS){const entry=await listEntry(scan,{...options,version:v});if(entry)accounts[v].push(entry);}
  }
- const generated=new Date(core.store.now()).toISOString(),values={};
- for(const v of LIST_VERSIONS){values[v]={license:LIST_LICENSE,attribution:LIST_ATTRIBUTION,generated,version:v,accounts:accounts[v]};core.store.cacheSet(cacheKey(v),values[v],LIST_TTL);}
- core.store.cacheSet(LIST_STAMP_KEY,{stamp},7*86400000);return values[version];
+ const generated=nowIso(core);
+ for(const v of LIST_VERSIONS){
+  const text=JSON.stringify({license:LIST_LICENSE,attribution:LIST_ATTRIBUTION,generated,version:v,accounts:accounts[v]}),etag=await listEtag(text);
+  db.prepare('INSERT OR REPLACE INTO cache VALUES(?,?,?)').run(cacheKey(v),text,expires);core.store.cacheSet(etagKey(v),{etag},ETAG_TTL);
+ }
+ core.store.cacheSet(LIST_STAMP_KEY,{stamp},ETAG_TTL);
+}
+const checkVersion=version=>{if(!LIST_VERSIONS.includes(version))throw new Error(`unknown list version ${version}`);};
+/** The whole list for `version` (signals-v2 by default) as an object: the newest completed scan per account. */
+export async function accountList(core,version=LIST_VERSION){
+ checkVersion(version);await refreshLists(core);return JSON.parse(freshText(core,version));
+}
+/** The same list as the JSON text the cache row holds, with its ETag: what the export route sends as is, so the Worker
+ *  neither parses, serialises nor hashes the list (over 1 MB; that work exceeded the Free plan's 10 ms of CPU per request
+ *  on every edge miss). An ETag row missing for this text (rows written before this function) is computed once and kept. */
+export async function accountListText(core,version=LIST_VERSION){
+ checkVersion(version);await refreshLists(core);
+ const text=freshText(core,version);let etag=core.store.cacheGet(etagKey(version))?.etag;
+ if(!etag){etag=await listEtag(text);core.store.cacheSet(etagKey(version),{etag},ETAG_TTL);}
+ return {text,etag};
+}
+/** The entries of the signals-v2 list under each 4-hex prefix, filtered in the data object so only those cross to the Worker. */
+export async function accountListBuckets(core,prefixes){
+ const {accounts}=await accountList(core);return Object.fromEntries(prefixes.map(p=>[p,accounts.filter(a=>a.h.startsWith(p))]));
 }
 /** Records one "Trust" press as (account hash, installation hash), once: a repeat changes nothing. A recorded appeal
  *  drops the cached list so the next build shows the new count. A malformed body is answered as a value (RPC carries
@@ -82,7 +109,7 @@ export function saveAppeal(core,body){
  if(db.prepare('SELECT 1 AS x FROM appeals WHERE h=? AND install_hash=?').get(h,installHash))return {ok:true,recorded:false};
  db.prepare('INSERT INTO appeals(h,install_hash,created_at,reason) VALUES(?,?,?,?)').run(h,installHash,new Date(core.store.now()).toISOString(),reason);
  // Every version carries the appeal count: drop them all, so neither list keeps the old count until its TTL.
- for(const v of LIST_VERSIONS)db.prepare('DELETE FROM cache WHERE key=?').run(cacheKey(v));
+ for(const v of LIST_VERSIONS)for(const k of [cacheKey(v),etagKey(v)])db.prepare('DELETE FROM cache WHERE key=?').run(k);
  return {ok:true,recorded:true};
 }
 

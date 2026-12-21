@@ -30,7 +30,7 @@ const posts=(u,n,text)=>Array.from({length:n},(_,i)=>({id:`p${i}`,author:u,kind:
 // A Worker app over a real data object, with the list route open and every list build counted.
 function world({env={},edge=true,now}={}){
  const core=new StoreObjectCore({storage:fakeStorage()},ENV,{prompt:'fixture prompt',...(now?{now}:{})});
- let builds=0;const stub=new Proxy(core,{get:(t,k)=>k==='listEntries'?(...a)=>{builds++;return t.listEntries(...a);}:t[k]});
+ let builds=0;const stub=new Proxy(core,{get:(t,k)=>['listEntries','listExport','listBuckets'].includes(k)?(...a)=>{builds++;return t[k](...a);}:t[k]});
  const caches=edge?fakeCaches():undefined,pending=[];
  const app=createWorkerApp({...ENV,WHOSPOST_LIST_ENABLED:'1',ASSETS:{fetch:async()=>new Response('')},SCAN_RATE_LIMITER:{limit:async()=>({success:true})},...env},{storeStub:stub,startScan:()=>{},caches,waitUntil:p=>pending.push(p)});
  return {core,app,caches,pending,builds:()=>builds};
@@ -96,6 +96,29 @@ test('without an edge cache the data object rebuilds only when the list would ch
  assert.equal((await (await get(app,EXPORT)).json()).accounts.length,2,'inside the five minutes the row still answers');
  t+=300000+1;const d=await (await get(app,EXPORT)).json();
  assert.equal(d.accounts.length,3,'a new completed scan rebuilds the list at the next expiry');assert.notEqual(d.generated,a.generated);
+});
+
+test('the export is the data object\'s stored text sent as is: its ETag is the old SHA-256 tag, kept while the list is kept, renewed by a rebuild or an appeal, and computed once for rows written before ETags were stored',async()=>{
+ let t=Date.UTC(2026,9,23,0,0,0);const {core,app}=world({edge:false,now:()=>t});seed(core);
+ const calls=[];for(const k of ['listEntries','listExport','listBuckets']){const original=core[k].bind(core);core[k]=(...a)=>{calls.push(k);return original(...a);};}
+ const first=await get(app,EXPORT),text=await first.text(),etag=first.headers.get('ETag');
+ assert.equal(etag,`"${sha256(text).slice(0,32)}"`,'the tag the Worker used to compute from the serialised list');
+ assert.equal(text,core.store.db.prepare('SELECT result_json FROM cache WHERE key=?').get(LIST_CACHE_KEY).result_json,'the body is the cache row, byte for byte');
+ assert.deepEqual(calls,['listExport'],'the Worker never receives the list as an object');
+ const v3=await get(app,EXPORT_V3),v3Text=await v3.text();assert.equal(v3.headers.get('ETag'),`"${sha256(v3Text).slice(0,32)}"`);assert.notEqual(v3.headers.get('ETag'),etag);
+ t+=300000+1;const kept=await get(app,EXPORT);
+ assert.equal(kept.headers.get('ETag'),etag,'nothing changed: the kept list keeps its tag');assert.equal(await kept.text(),text);
+ assert.equal((await get(app,EXPORT,{'If-None-Match':etag})).status,304);
+ // A row from before ETags were stored: the tag is computed from the text once and kept.
+ core.store.db.prepare("DELETE FROM cache WHERE key LIKE 'list:%:etag'").run();
+ assert.equal((await get(app,EXPORT)).headers.get('ETag'),etag);assert.equal(core.store.cacheGet(`${LIST_CACHE_KEY}:etag`).etag,etag.slice(1,-1));
+ const added=core.store.create('sample_new');core.store.update(added.id,{status:'completed'});t+=300000+1;
+ const rebuilt=await get(app,EXPORT),rebuiltText=await rebuilt.text();
+ assert.equal(JSON.parse(rebuiltText).accounts.length,3);assert.notEqual(rebuilt.headers.get('ETag'),etag);assert.equal(rebuilt.headers.get('ETag'),`"${sha256(rebuiltText).slice(0,32)}"`);
+ const appeal=await app(new Request(APPEAL,{method:'POST',headers:{Origin:EXT,'Content-Type':'application/json'},body:JSON.stringify({h:sha256('sample_hit'),installHash:'c'.repeat(64)})}));
+ assert.equal(appeal.status,200);
+ const after=await get(app,EXPORT),afterText=await after.text();
+ assert.equal(after.headers.get('ETag'),`"${sha256(afterText).slice(0,32)}"`,'an appeal drops the list and its tag together');assert.notEqual(after.headers.get('ETag'),rebuilt.headers.get('ETag'));
 });
 
 test('buckets answer the requested 4-hex prefixes only, share one edge entry per canonical prefix set, and reject bad input',async()=>{
