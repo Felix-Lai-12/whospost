@@ -181,7 +181,7 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
  };
  // Public hashed account list for the browser extension (/api/list/v1/*), behind WHOSPOST_LIST_ENABLED=1. The two GET
  // answers are public data kept at the edge for LIST_EDGE_TTL under a key without the query string (export) or with the
- // prefixes canonicalised (buckets), so the data object rebuilds the list at most once an hour per data center; a
+ // prefixes canonicalised (buckets), so each data center asks the data object at most once per LIST_EDGE_TTL; a
  // matching If-None-Match is answered 304 here, so every installation's hourly refresh usually carries no body. The
  // CORS header is added per request after the cache, so one stored copy (carrying none) serves every extension.
  // strict: the whitelist must name the extension (new scans: an empty WHOSPOST_EXTENSION_IDS keeps that channel closed);
@@ -194,7 +194,8 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
  const extensionOrigin=request=>{const origin=request.headers.get('origin');return extensionIdAllowed(origin)?origin:null;};
  const scanExtensionOrigin=request=>{const origin=request.headers.get('origin');return extensionIdAllowed(origin,{strict:true})?origin:null;};
  const withCors=(response,origin,extra={})=>{if(origin){response.headers.set('Access-Control-Allow-Origin',origin);response.headers.set('Vary','Origin');for(const [k,v] of Object.entries(extra))response.headers.set(k,v);}return response;};
- const listJson=async(key,body)=>{const text=JSON.stringify(body);return edgeStore(key,new Response(text,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':`public, max-age=${LIST_EDGE_TTL}`,'ETag':`"${hex(await sha256(text)).slice(0,32)}"`,'X-Content-Type-Options':'nosniff'}}),true);};
+ const listText=(key,text,etag)=>edgeStore(key,new Response(text,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':`public, max-age=${LIST_EDGE_TTL}`,'ETag':etag,'X-Content-Type-Options':'nosniff'}}),true);
+ const listJson=async(key,body)=>{const text=JSON.stringify(body);return listText(key,text,`"${hex(await sha256(text)).slice(0,32)}"`);};
  const notModified=(request,response)=>{
   const etag=response.headers.get('etag'),given=request.headers.get('if-none-match');
   if(!etag||!given||!given.split(',').some(t=>t.trim()===etag))return response;
@@ -206,7 +207,9 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
   if(request.method==='OPTIONS')return origin?withCors(new Response(null,{status:204}),origin,{'Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, If-None-Match','Access-Control-Max-Age':'86400'}):new Response(null,{status:403});
   if(request.method==='GET'&&(url.pathname===LIST_EXPORT_PATH||url.pathname===LIST_EXPORT_V3_PATH)){
    const key=new Request(`${url.origin}${url.pathname}`);
-   const response=await edgeMatch(key)??await listJson(key,await storeStub.listEntries(url.pathname===LIST_EXPORT_V3_PATH?'signals-v3':undefined));
+   let response=await edgeMatch(key);
+   // The data object hands over the stored text and its ETag: nothing here parses, serialises or hashes the list.
+   if(!response){const {text,etag}=await storeStub.listExport(url.pathname===LIST_EXPORT_V3_PATH?'signals-v3':undefined);response=await listText(key,text,`"${etag}"`);}
    return withCors(notModified(request,response),origin,{'Access-Control-Expose-Headers':'ETag'});
   }
   if(request.method==='GET'&&url.pathname==='/api/list/v1/buckets'){
@@ -214,7 +217,7 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
    if(!prefixes.length||prefixes.length>LIST_BUCKETS_MAX||!prefixes.every(p=>/^[a-f0-9]{4}$/.test(p)))return withCors(json(400,{error:`p 要是 1 到 ${LIST_BUCKETS_MAX} 個 4 位 hex 前綴，以逗號分隔`}),origin);
    const key=new Request(`${url.origin}/api/list/v1/buckets?p=${prefixes.join(',')}`);
    let response=await edgeMatch(key);
-   if(!response){const {accounts}=await storeStub.listEntries();response=await listJson(key,Object.fromEntries(prefixes.map(p=>[p,accounts.filter(a=>a.h.startsWith(p))])));}
+   if(!response)response=await listJson(key,await storeStub.listBuckets(prefixes));
    return withCors(notModified(request,response),origin,{'Access-Control-Expose-Headers':'ETag'});
   }
   if(request.method==='POST'&&url.pathname==='/api/list/v1/appeal'){

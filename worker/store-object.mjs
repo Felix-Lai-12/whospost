@@ -4,7 +4,7 @@ import {AiService,CONTENT_CONTRACT} from '../server/ai/service.mjs';
 import {selectTransport} from '../server/ai/provider.mjs';
 import {doSql} from './do-sql.mjs';
 import {log} from './log.mjs';
-import {accountList,saveAppeal,saveProfileReport,profileStats,PROFILE_TABLE_SQL} from './account-list.mjs';
+import {accountList,accountListText,accountListBuckets,saveAppeal,saveProfileReport,profileStats,PROFILE_TABLE_SQL} from './account-list.mjs';
 import {saveReport,telemetrySummary as reportSummary,TELEMETRY_TABLE_SQL,COUNTERS as TELEMETRY_COUNTERS} from './ext-telemetry.mjs';
 import {signalScore} from '../shared/signals.mjs';
 import {extRepliesTarget,saveExtReplies,extRepliesSummary,EXT_REPLIES_TABLE_SQL} from './ext-replies.mjs';
@@ -71,6 +71,9 @@ export class StoreObjectCore{
  }
  /** The public hashed account list for the extension (worker/account-list.mjs), signals-v2 unless `version` says v3. */
  listEntries(version){return accountList(this,version);}
+ /** The export as stored text and ETag, and the v2 entries under the given hash prefixes (the two public list routes). */
+ listExport(version){return accountListText(this,version);}
+ listBuckets(prefixes){return accountListBuckets(this,prefixes);}
  appeal(body){return saveAppeal(this,body);}
  profileReport(body,reporter){return saveProfileReport(this,body,reporter);}
  profileStats(){return profileStats(this);}

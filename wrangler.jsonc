@@ -14,9 +14,9 @@
   // Browser Rendering: the browser fetch provider opens public Threads pages from Cloudflare's network. Plain
   // `wrangler dev` drives a local Chrome; `wrangler dev --remote` uses the real service. Used by the ScanJob object.
   "browser": { "binding": "BROWSER" },
-  // Parsing one profile page is well under a second of CPU; the ceiling only guards a parser gone wrong while
-  // puppeteer waits (waiting is not CPU). Applies to the Worker and its Durable Objects alike.
-  "limits": { "cpu_ms": 60000 },
+  // No "limits" block: the account goes back to the Workers Free plan on 2027-01-21 (10 ms of CPU per Worker request),
+  // and the docs do not say a Free-plan deploy accepts a higher cpu_ms. Until 2026-12 this was { "cpu_ms": 60000 }, a
+  // ceiling for a parser gone wrong while puppeteer waits (waiting is not CPU); the plan's own limit now plays that part.
   "durable_objects": {
     "bindings": [
       { "name": "STORE", "class_name": "WhospostStore" },
