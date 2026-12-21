@@ -194,7 +194,7 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
  const extensionOrigin=request=>{const origin=request.headers.get('origin');return extensionIdAllowed(origin)?origin:null;};
  const scanExtensionOrigin=request=>{const origin=request.headers.get('origin');return extensionIdAllowed(origin,{strict:true})?origin:null;};
  const withCors=(response,origin,extra={})=>{if(origin){response.headers.set('Access-Control-Allow-Origin',origin);response.headers.set('Vary','Origin');for(const [k,v] of Object.entries(extra))response.headers.set(k,v);}return response;};
- const listText=(key,text,etag)=>edgeStore(key,new Response(text,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':`public, max-age=${LIST_EDGE_TTL}`,'ETag':etag,'X-Content-Type-Options':'nosniff'}}),true);
+ const listText=(key,body,etag)=>edgeStore(key,new Response(body,{headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':`public, max-age=${LIST_EDGE_TTL}`,'ETag':etag,'X-Content-Type-Options':'nosniff'}}),true);
  const listJson=async(key,body)=>{const text=JSON.stringify(body);return listText(key,text,`"${hex(await sha256(text)).slice(0,32)}"`);};
  const notModified=(request,response)=>{
   const etag=response.headers.get('etag'),given=request.headers.get('if-none-match');
@@ -208,8 +208,9 @@ export function createWorkerApp(env,{storeStub,backup,ogStub=null,startScan,fetc
   if(request.method==='GET'&&(url.pathname===LIST_EXPORT_PATH||url.pathname===LIST_EXPORT_V3_PATH)){
    const key=new Request(`${url.origin}${url.pathname}`);
    let response=await edgeMatch(key);
-   // The data object hands over the stored text and its ETag: nothing here parses, serialises or hashes the list.
-   if(!response){const {text,etag}=await storeStub.listExport(url.pathname===LIST_EXPORT_V3_PATH?'signals-v3':undefined);response=await listText(key,text,`"${etag}"`);}
+   // The data object hands over the stored text as a body stream with its ETag: nothing here parses, serialises,
+   // hashes or even holds the list as a string.
+   if(!response){const stored=await storeStub.listExport(url.pathname===LIST_EXPORT_V3_PATH?'signals-v3':undefined);response=listText(key,stored.body,stored.headers.get('etag'));}
    return withCors(notModified(request,response),origin,{'Access-Control-Expose-Headers':'ETag'});
   }
   if(request.method==='GET'&&url.pathname==='/api/list/v1/buckets'){
